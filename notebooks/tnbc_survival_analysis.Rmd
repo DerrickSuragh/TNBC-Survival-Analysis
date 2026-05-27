@@ -1,0 +1,209 @@
+---
+output:
+  word_document: default
+  html_document: default
+---
+title: "TNBC AIM 2"
+author: "Derrick Suragh"
+date: "2026-05-04"
+output: word_document
+
+---
+
+```{r}
+
+
+
+#Setup the patient-level dataset for Aim 2
+
+# Load libraries
+library(survival)
+library(survminer)
+library(glmnet)
+
+# Load main cell-level dataset
+df <- read.csv("~/Downloads/cellData_with_coordinates_and_types.csv")
+
+# Load tumor architecture classification per patient
+architecture_data <- read.csv("~/Downloads/patient_class.csv", header = FALSE)
+colnames(architecture_data) <- c("SampleID", "tumor_architecture")
+
+# Convert numeric class labels (0,1,2) to descriptive architecture types
+# This aligns with categories used in Keren et al.
+architecture_data$tumor_architecture <- factor(
+  architecture_data$tumor_architecture,
+  levels = c(0, 1, 2),
+  labels = c("Cold", "Mixed", "Compartmentalized")
+)
+
+# Match original paper 
+# Exclude SampleIDs 42, 43, and 44
+df <- df[!df$SampleID %in% c(42, 43, 44), ]
+architecture_data <- architecture_data[!architecture_data$SampleID %in% c(42, 43, 44), ]
+
+# Identify PD1+ cells using 0.5 threshold from paper
+pd1_threshold <- 0.5
+df_pd1 <- df[df$PD1 > pd1_threshold, ]
+
+# Keep only PD1+ CD8 and PD1+ CD4 T cells
+pd1_tagged <- df_pd1[df_pd1$cellType %in% c("CD8_T_cell", "CD4_T_cell"), ]
+
+# Calculate patient-level PD1 counts and R_PD1
+# R_PD1 = log2((PD1+CD8 + 1) / (PD1+CD4 + 1))
+split_data <- split(pd1_tagged, pd1_tagged$SampleID)
+
+pd1_ratios <- lapply(split_data, function(x) {
+  cd8 <- sum(x$cellType == "CD8_T_cell")
+  cd4 <- sum(x$cellType == "CD4_T_cell")
+  ratio <- log2((cd8 + 1) / (cd4 + 1))
+  return(data.frame(PD1_CD8 = cd8, PD1_CD4 = cd4, R_PD1 = ratio))
+})
+
+R_PD1_by_patient <- do.call(rbind, pd1_ratios)
+R_PD1_by_patient$SampleID <- as.numeric(names(pd1_ratios))
+
+# Compute immune count per patient
+# Used as proxy for TIL abundance
+immune_only <- df[df$isImmune == TRUE, ]
+immune_counts <- aggregate(cellLabelInImage ~ SampleID, data = immune_only, FUN = length)
+colnames(immune_counts)[2] <- "ImmuneCount"
+
+# Merge patient-level PD1 data with immune counts and tumor architecture
+patient_data <- merge(R_PD1_by_patient, immune_counts, by = "SampleID", all.x = TRUE)
+patient_data <- merge(patient_data, architecture_data, by = "SampleID", all.x = TRUE)
+
+# Filter dataset to include only Mixed and Compartmentalized tumors
+# This matches Aim 1 analysis
+patient_data <- patient_data[
+  patient_data$tumor_architecture %in% c("Mixed", "Compartmentalized"),
+]
+
+# Simulate survival data
+
+set.seed(0)
+patient_data$time <- rexp(nrow(patient_data), rate = 0.1)
+patient_data$time <- patient_data$time * exp(-0.3 * patient_data$R_PD1)
+patient_data$status <- rbinom(nrow(patient_data), size = 1, prob = 0.7)
+```
+
+```{r} 
+# ----------------
+# Dichotomize
+patient_data$pd1_group <- ifelse(patient_data$R_PD1 > 0,
+                                 "CD8-dominant",
+                                 "CD4-dominant")
+
+table(patient_data$pd1_group)
+``` 
+
+```{r}
+# ----------------
+# Kaplan-Meier
+surv_obj <- Surv(time = patient_data$time, event = patient_data$status)
+
+km_fit <- survfit(surv_obj ~ pd1_group, data = patient_data)
+
+ggsurvplot(
+  km_fit,
+  data = patient_data,
+  risk.table = TRUE,
+  pval = TRUE
+)
+
+
+
+logrank_test <- survdiff(Surv(time, status) ~ pd1_group, data = patient_data)
+logrank_test
+
+print(km_fit)
+```
+```{r}
+# ----------------
+# Univariate Cox
+cox_model <- coxph(Surv(time, status) ~ R_PD1, data = patient_data)
+summary(cox_model)
+
+# ----------------
+# PH assumption
+ph_test <- cox.zph(cox_model)
+ph_test
+plot(ph_test)
+```
+
+```{r}
+# ----------------
+# Multivariate Cox
+# Here, log(ImmuneCount) is used as the TIL-score proxy
+multi_cox <- coxph(
+  Surv(time, status) ~ R_PD1 + tumor_architecture + log(ImmuneCount),
+  data = patient_data
+)
+summary(multi_cox)
+
+# ----------------
+# Interaction model
+# Add R_PD1:architecture interaction term
+interaction_cox <- coxph(
+  Surv(time, status) ~ R_PD1 * tumor_architecture,
+  data = patient_data
+)
+summary(interaction_cox)
+
+# Compare main-effects vs interaction model with likelihood ratio test
+anova(multi_cox, interaction_cox, test = "LRT")
+```
+
+```{r}
+# ----------------
+# Ridge Cox
+ridge_data <- patient_data[
+  complete.cases(patient_data[, c("time", "status", "R_PD1", "ImmuneCount", "tumor_architecture")]),
+]
+
+x <- model.matrix(~ R_PD1 + log(ImmuneCount) + tumor_architecture, data = ridge_data)[, -1]
+y <- Surv(ridge_data$time, ridge_data$status)
+
+ridge_model <- cv.glmnet(x, y, family = "cox", alpha = 0)
+
+plot(ridge_model)
+ridge_model$lambda.min
+coef(ridge_model, s = "lambda.min")
+```
+
+```{r}
+# ----------------
+# Model comparison
+# Compare architecture-only vs architecture + R_PD1
+
+# Architecture-only model
+arch_only_cox <- coxph(
+  Surv(time, status) ~ tumor_architecture,
+  data = patient_data
+)
+summary(arch_only_cox)
+
+# Architecture + R_PD1 model
+arch_rpd1_cox <- coxph(
+  Surv(time, status) ~ tumor_architecture + R_PD1,
+  data = patient_data
+)
+summary(arch_rpd1_cox)
+
+# AIC comparison
+AIC(cox_model, multi_cox, interaction_cox, arch_only_cox, arch_rpd1_cox)
+
+# Concordance comparison
+summary(arch_only_cox)$concordance
+summary(arch_rpd1_cox)$concordance
+summary(cox_model)$concordance
+summary(multi_cox)$concordance
+summary(interaction_cox)$concordance
+
+
+
+
+
+
+
+```
+
